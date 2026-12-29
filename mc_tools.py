@@ -1,716 +1,483 @@
+from system.lib.java import eval_pyjinn_script as eps
+from threading import Thread, get_ident
+from socket import socket
+import json
+from queue import Queue
+from concurrent.futures import Future
+from uuid import uuid4
 import sys
-if "Pyjinn" in sys.version: sys.exit("Not pyjinnable")
+from system.lib.minescript import version_info, EventQueue
 
-if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        args = " ".join(sys.argv[1:]).replace(r"\n","\n").replace(r"\$","'").replace("/$",'"')
-        exec(f"""from minescript import EventQueue\nEventQueue().register_world_listener()\nfrom mc_tools import *\n{args}""")
-        sys.exit(1)
+verinf = version_info()
+version = tuple(map(int, verinf.minecraft.split(".")))
+if len(version) < 3:
+    version += (0,) * (3 - len(version))
 
-from system.lib.minescript import execute, job_info, version_info, log
+version_mappings = {
+    "screen_const": {
+        ((0,0,0),(26,1,2)): ("",".screen",".setScreen"),
+        ((26,2,0),(99,99,99)): (".gui",".gui.screen()",".gui.setScreen")
+    },
+    "toast_const": {
+        ((0,0,0),(26,1,2)): ("getToastManager","SystemToast.multiLine","mc,"),
+        ((26,2,0), (99,99,99)): ("toastManager","SystemToast","")
+    }
+}
 
-version = version_info().minescript
-ver = ""
-for char in version:
-    try: ver += str(int(char))
+screen_mapping = [v for k,v in version_mappings["screen_const"].items() if k[0] <= version <= k[1]][0]
+toast_mapping = [v for k,v in version_mappings["toast_const"].items() if k[0] <= version <= k[1]][0]
+_concurrent = {}
+_action_queue = Queue()
+_snapshot = {}
+
+_bridge = socket()
+_bridge.bind(("127.0.0.1", 0))
+_bridge.listen(1)
+_port = _bridge.getsockname()[1]
+
+_script = eps(
+r"""
+import pyjinn_json as json
+import atexit
+BufferedWriter = JavaClass("java.io.BufferedWriter")
+OutputStreamWriter = JavaClass("java.io.OutputStreamWriter")
+Socket = JavaClass("java.net.Socket")
+StandardCharsets = JavaClass("java.nio.charset.StandardCharsets")
+BufferedReader = JavaClass("java.io.BufferedReader")
+InputStreamReader = JavaClass("java.io.InputStreamReader")
+mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
+ServerboundContainerClosePacket = JavaClass("net.minecraft.network.protocol.game.ServerboundContainerClosePacket")
+BlockPos = JavaClass("net.minecraft.core.BlockPos")
+ServerboundUseItemOnPacket = JavaClass("net.minecraft.network.protocol.game.ServerboundUseItemOnPacket")
+ServerboundSwingPacket = JavaClass("net.minecraft.network.protocol.game.ServerboundSwingPacket")
+Direction = JavaClass("net.minecraft.core.Direction")
+InteractionHand = JavaClass("net.minecraft.world.InteractionHand")
+HitResult = JavaClass("net.minecraft.world.phys.BlockHitResult")
+Vec3 = JavaClass("net.minecraft.world.phys.Vec3")
+ServerboundPlayerActionPacket = JavaClass("net.minecraft.network.protocol.game.ServerboundPlayerActionPacket")
+Runtime = JavaClass("java.lang.Runtime")
+Throwable = JavaClass("java.lang.Throwable")
+CrashReport = JavaClass("net.minecraft.CrashReport")
+Component = JavaClass("net.minecraft.network.chat.Component")
+Thread = JavaClass("java.lang.Thread")
+ClientboundSetTimePacket = JavaClass("net.minecraft.network.protocol.game.ClientboundSetTimePacket")
+ServerAddress = JavaClass("net.minecraft.client.multiplayer.resolver.ServerAddress")
+ServerData = JavaClass("net.minecraft.client.multiplayer.ServerData")
+ConnectScreen = JavaClass("net.minecraft.client.gui.screens.ConnectScreen")
+TitleScreen = JavaClass("net.minecraft.client.gui.screens.TitleScreen")
+JoinMultiplayerScreen = JavaClass("net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen")
+System = JavaClass("java.lang.System")
+ToastManager = JavaClass("net.minecraft.client.gui.components.toasts.ToastManager")
+SystemToast = JavaClass("net.minecraft.client.gui.components.toasts.SystemToast")
+
+bridge = Socket("127.0.0.1", """ + str(_port) + r""")
+bridge.setSoTimeout(1)
+writer = BufferedWriter(OutputStreamWriter(bridge.getOutputStream(), StandardCharsets.UTF_8))
+reader = BufferedReader(InputStreamReader(bridge.getInputStream(), StandardCharsets.UTF_8))
+frame_snapshot = {}
+sleep_ticks_queue = []
+
+
+screen_ids = 0
+screens = {}
+def save_screen():
+    global screen_ids
+    screens[screen_ids] = mc""" + screen_mapping[1] + r"""
+    screen_ids += 1
+    return screen_ids-1
+def garbage_collect_screen(id):
+    del screens[id]
+
+interaction_mappings = {
+    "up": Direction.UP,
+    "down": Direction.DOWN,
+    "north": Direction.NORTH,
+    "east": Direction.EAST,
+    "south": Direction.SOUTH,
+    "west": Direction.WEST,
+    "main": InteractionHand.MAIN_HAND,
+    "off": InteractionHand.OFF_HAND,
+}
+def packet_use(x,y,z,direction,hand):
+    dir = interaction_mappings[direction]
+    hand = interaction_mappings[hand]
+    hit = HitResult(Vec3(x,y,z), dir, BlockPos(x,y,z), False)
+    mc.getConnection().send(ServerboundUseItemOnPacket(hand, hit, 0))
+    mc.getConnection().send(ServerboundSwingPacket(hand))
+swinging = None
+def packet_mine(action,x,y,z,direction,hand):
+    global swinging
+    dir = interaction_mappings[direction]
+    hand = interaction_mappings[hand]
+    pos = BlockPos(x,y,z)
+    hit = HitResult(Vec3(x,y,z), dir, pos, False)
+    if action == "begin":
+        swinging = hand
+        mc.getConnection().send(ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir))
+    elif action == "end":
+        swinging = None
+        mc.getConnection().send(ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir))
+    else:
+        swinging = None
+        mc.getConnection().send(ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, dir))
+
+
+def join_server(payload):
+    ip, delay = payload["args"]
+    should_return = False
+    def connect():
+        nonlocal should_return
+        if delay > 0:
+            Thread.sleep(int({delay}*1000))
+        ConnectScreen.startConnecting(JoinMultiplayerScreen(TitleScreen()),mc,ServerAddress.parseString(ip),ServerData("Minecraft Server",ip,ServerData.Type.OTHER),False,None)
+        should_return = True
+    def world(event):
+        if event.connected:
+            if should_return:
+                remove_event_listener(el)
+                return_call({"ufcid":payload["ufcid"],"result":None})
+            return
+        mc.execute(connect)
+    el = add_event_listener("world",world)
+    mappings["disconnect"]()
+
+
+chat_scale = 0
+def hide_chat():
+    global chat_scale
+    cs = mc.options.chatScale().get()
+    if cs > 0: chat_scale = cs
+    mc.options.chatScale().set(0.0)
+def show_chat():
+    mc.options.chatScale().set(chat_scale)
+
+toast_types = {
+    "system":SystemToast.SystemToastId.PERIODIC_NOTIFICATION,
+}
+def show_toast(title, message):
+    mc""" + screen_mapping[0] + r""".""" + toast_mapping[0] + r"""().addToast(""" + toast_mapping[1] + r"""(""" + toast_mapping[2] + r""" toast_types["system"], Component.literal(title), Component.literal(message)))
+
+
+class OpCodes:
+    CALL = 0
+    DELAYED = 1
+
+mappings = {
+    "test": lambda *_: print("TESTT!",*_),
+    "close": lambda: mc""" + screen_mapping[2] + r"""(None),
+    "packet_close": lambda: mc.getConnection().send(ServerboundContainerClosePacket(mc.player.containerMenu.containerId)),
+    "save_screen": save_screen,
+    "garbage_collect_screen":garbage_collect_screen,
+    "restore_screen": lambda id: mc""" + screen_mapping[2] + r"""(screens[id]),
+    "packet_use":packet_use,
+    "packet_mine":packet_mine,
+    "terminate":lambda: Runtime.getRuntime().halt(1),
+    "crash": lambda reason: mc.execute(lambda: (mc.delayCrash(CrashReport("Controlled crash from MC-Tools",Throwable(reason))), mc.handleDelayedCrash())),
+    "disconnect": lambda: mc.player.connection.getConnection().disconnect(Component.translatable("multiplayer.disconnect.generic")),
+    "terminate_connection": lambda: mc.getConnection().close(),
+    "show_chat":show_chat,
+    "hide_chat":hide_chat,
+    "sleep_ticks": lambda payload: sleep_ticks_queue.append([payload["args"][0],payload["ufcid"]]),
+    "freeze": lambda time: Thread.sleep(time*1000),
+    "join_server":join_server,
+    "save_and_quit":lambda keep: mc.disconnect(TitleScreen(), keep),
+    "show_toast": show_toast,
+    "execute_and_leave": lambda cmd: (execute(cmd), mappings["disconnect"]()),
+    "rsrp": lambda: mc.clearDownloadedResourcePacks()
+}
+
+def return_call(data, hasfailed=False):
+    if not hasfailed: data["fail"] = False
+    try: writer.write(json.dumps(data)+"\n")
+    except Exception as e:
+        if not str(e).strip().endswith("Connection reset by peer"): raise e
+
+def handle_instruction(payload):
+    if payload["OP"] == OpCodes.CALL: return_call({"ufcid":payload["ufcid"], "result": mappings[payload["func"]](*payload["args"])})
+    elif payload["OP"] == OpCodes.DELAYED: mappings[payload["func"]](payload)
+    else: raise Exception(f"Unkown OPCODE {payload["OP"]}")
+
+def calculate_frame_snapshot():
+    global frame_snapshot
+    ttime = frame_snapshot.get("tick_time",0)
+    frame_snapshot["tps"] = (1 / ttime) if ttime > 0 else 0
+    d = (System.currentTimeMillis() - prev_tps_packet)/1000
+    frame_snapshot["tslt"] = d if (d > (frame_snapshot.get("tick_time", 0) * frame_snapshot["tps"] * 1.2)) else frame_snapshot.get("tick_time", 0)
+    frame_snapshot["fps"] = mc.getFps()
+    return frame_snapshot
+
+def main(_):
+    iters = 0
+    lines = []
+    while True:
+        iters += 1
+        if iters > 100: log("[MC-Tools] Overloaded! Exiting reader...") ; break
+        try:
+            if not reader.ready(): break
+            line = reader.readLine()
+            if line: lines.append(line)
+            else: break
+        except Exception as e:
+            break
+    for line in lines:
+        payload = json.loads(line)
+        try: handle_instruction(payload)
+        except Exception as e: return_call({"ufcid":payload["ufcid"],"fail":True,"reason":str(e)},hasfailed=True)
+    return_call({"ufcid":"snapshot","fail":False,"snapshot":calculate_frame_snapshot()})
+    try: writer.flush()
     except: pass
 
-if int(ver) < 5011: sys.exit("Please update to 5.0b11")
+def tick(_):
+    if swinging:
+        mc.getConnection().send(ServerboundSwingPacket(swinging))
+    for i in range(len(sleep_ticks_queue)):
+        item = sleep_ticks_queue[i]
+        item[0] -= 1
+        if item[0] <= 0:
+            sleep_ticks_queue.pop(i)
+            return_call({"ufcid":item[1],"result":None,"fail":False})
+    writer.flush()
 
-from system.lib.java import eval_pyjinn_script as _eps, JavaClass
-from time import perf_counter, sleep
-from pathlib import Path
-from threading import Thread, Lock
-import os
-from typing import Any
+prev_tps_packet = System.currentTimeMillis()
+def s2c(event):
+    global prev_tps_packet
+    if isinstance(event.packet, ClientboundSetTimePacket):
+        now = System.currentTimeMillis()
+        tick_time = (now - prev_tps_packet) / 20000
+        frame_snapshot["tick_time"] = tick_time
+        prev_tps_packet = now
 
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
+listeners = [
+add_event_listener("render",main),
+add_event_listener("tick",tick),
+add_event_listener("clientbound_packet", s2c)
+]
 
-chat_scale = mc.options.chatScale().get()
-chat_scale = 1.0 if chat_scale == 0 else chat_scale
-buffer_list = []
-tick_time = -1
-session = 0
-_time_since_last_tick = 0
-lock = Lock()
-cmd_history = Path(os.getcwd()).resolve() / "command_history.txt"
-
-path = Path(__file__).parent.resolve() / "tick_time.txt"
-
-def _log(s):
-    log(f"[MCT] {s}")
-
-def _raise(type,msg):
-    raise eval(type)(msg)
-
-script = _eps(
-r"""
-if "mc_tools" not in __script__.vars["game"]:
-    __script__.vars["game"]["mc_tools"] = {}
-
-def sgv(key,dat):
-    __script__.vars["game"]["mc_tools"][key] = dat
-
-def ggv(key):
-    return __script__.vars["game"]["mc_tools"][key]
+def atexit_worker():
+    for listener in listeners:
+        remove_event_listener(listener)
+atexit.register(atexit_worker)
 """)
 
-sgv = script.get("sgv")
-ggv = script.get("ggv")
+_conn, _ = _bridge.accept()
+_writer = _conn.makefile(mode="w",encoding="utf-8")
+_reader = _conn.makefile(mode="r",encoding="utf-8")
 
-def get_minescript_version_index() -> int:
-    """
-    Returns the version index of minescript
-    """
-    return int(ver)
+def __reader__():
+    while True:
+        data = json.loads(_reader.readline())
+        if data["fail"]:
+            if data["ufcid"] == -1: print("[MC-Tools]",data["reason"],file=sys.stderr)
+            else: _concurrent[data["ufcid"]].set_exception(McToolsException(data["reason"]))
+        else:
+            if data["ufcid"] == -1: pass
+            elif data["ufcid"] == "snapshot":
+                _snapshot.update(data["snapshot"])
+            else: _concurrent.pop(data["ufcid"]).set_result(data)
 
-def set_global_variable(key:str,dat:Any):
-    """
-    Set a global variable
-    Global variables can be accessed by any process, and persist until a restart
-    """
-    sgv(key,dat)
+def __writer__():
+    while True:
+        ac = _action_queue.get()
+        _writer.write(json.dumps(ac)+"\n")
+        while _action_queue.qsize() != 0:
+            ac = _action_queue.get_nowait()
+            _writer.write(json.dumps(ac)+"\n")
+        _writer.flush()
 
-def get_global_variable(key:str) -> Any:
-    """
-    Get a global variable
-    Global variables can be accessed by any process, and persist until a restart
-    """
-    return ggv(key)
+Thread(target=__reader__,daemon=True).start()
+Thread(target=__writer__,daemon=True).start()
 
-def eps(code:str):
-    """
-    Executes some pyjinn code
-    Non blocking and very fast, but you cannot have returns
-    Also code cannot contain >'< (single quote)
-    """
-    if not code.startswith("\n"):
-        code = "\n" + code
-    if not code.endswith("\n"):
-        code += "\n"
-    code = code.replace("\n","' '")[2:-2]
-    execute(fr"\eval {code}")
+class _OpCodes:
+    CALL = 0
+    DELAYED = 1
+
+class McToolsException(Exception): pass
+class GarbageCollectable:
+    garbage_mappings = {
+        "screen":"garbage_collect_screen"
+    }
+    def __init__(self,garbage_type, garbage_id):
+        self.garbage_collector = self.garbage_mappings.get(garbage_type, garbage_type)
+        self.garbage_id = garbage_id
+
+    def __del__(self):
+        noreturn_function_call(self.garbage_collector,self.garbage_id)
+class GarbageCollectableScreen(GarbageCollectable):
+    def __init__(self, id):
+        super().__init__("screen", id)
+
+def new_ufcid(): return f"{get_ident()}@{uuid4()}"
+
+def noreturn_function_call(func:str, *args):
+    _action_queue.put_nowait({"ufcid":-1,"OP":_OpCodes.CALL,"func":func,"args":args})
+
+def await_function_call(func:str, *args):
+    ufcid = new_ufcid()
+    future = Future()
+    _concurrent[ufcid] = future
+    _action_queue.put_nowait({"ufcid":ufcid,"OP":_OpCodes.CALL,"func":func,"args":args})
+    return future.result()["result"]
+
+def delayed_function_call(func:str, *args):
+    ufcid = new_ufcid()
+    future = Future()
+    _concurrent[ufcid] = future
+    _action_queue.put_nowait({"ufcid":ufcid,"OP":_OpCodes.DELAYED,"func":func,"args":args})
+    return future.result()["result"]
+
+
 
 def close():
     """
     Close the currently open screen without sending a packet to the server.
     Ie, using this to close a screen will make the server think you still have it opened.
     """
-    eps(
-r"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-mc.setScreen(None)
-""")
+    noreturn_function_call("close")
 
 def packet_close():
     """
     Close the currently open screen on the server side.
     Ie, using this to close a screen, will make the server think you closed it, but its still open on your client side.
     """
-    eps(
-r"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-ServerboundContainerClosePacket = JavaClass("net.minecraft.network.protocol.game.ServerboundContainerClosePacket")
-mc.getConnection().send(ServerboundContainerClosePacket(mc.player.containerMenu.containerId))
-""")
+    noreturn_function_call("packet_close")
 
 def save_screen():
     """
     Save a screen, to restore later.
     """
-    return mc.screen
+    return GarbageCollectableScreen(await_function_call("save_screen"))
 
-def restore_screen(screen):
+def restore_screen(screen:GarbageCollectableScreen):
     """
     Restore a screen on the client, using a saved screen.
     """
-    mc.setScreen(screen)
+    noreturn_function_call("restore_screen",screen.garbage_id)
 
 def packet_use(x,y,z,direction="up",hand="main"):
-    """"
+    """
     Do a right click on a block on the server side.
     """
-    eps(
-fr"""
-BlockPos = JavaClass("net.minecraft.core.BlockPos")
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-ServerboundUseItemOnPacket = JavaClass("net.minecraft.network.protocol.game.ServerboundUseItemOnPacket")
-ServerboundSwingPacket = JavaClass("net.minecraft.network.protocol.game.ServerboundSwingPacket")
-dir = JavaClass("net.minecraft.core.Direction")
-InteractionHand = JavaClass("net.minecraft.world.InteractionHand")
-HitResult = JavaClass("net.minecraft.world.phys.BlockHitResult")
-Vec3 = JavaClass("net.minecraft.world.phys.Vec3")
-x = {x}
-y = {y}
-z = {z}
-direction = "{direction}"
-hand = "{hand}"
-pos = BlockPos(x,y,z)
-if direction.lower().strip() == "up": direction = dir.UP
-elif direction.lower().strip() == "down": direction = dir.DOWN
-elif direction.lower().strip() == "north": direction = dir.NORTH
-elif direction.lower().strip() == "east": direction = dir.EAST
-elif direction.lower().strip() == "south": direction = dir.SOUTH
-elif direction.lower().strip() == "west": direction = dir.WEST
-if hand.lower().strip() == "main": hand = InteractionHand.MAIN_HAND
-elif hand.lower().strip() == "off": hand = InteractionHand.SECONDARY_HAND
-hit = HitResult(Vec3(pos.getX(), pos.getY(), pos.getZ()), direction, pos, False)
-mc.getConnection().send(ServerboundUseItemOnPacket(hand, hit, 0))
-mc.getConnection().send(ServerboundSwingPacket(hand))
-""")
+    noreturn_function_call("packet_use",x,y,z,direction.lower(),hand.lower())
 
-def packet_mine(x,y,z,direction="up",hand="main"):
-    """"
-    Mine a block, on the server side.
+def packet_mine(action,x,y,z,direction="up",hand="main"):
     """
-    eps(
-fr"""
-BlockPos = JavaClass("net.minecraft.core.BlockPos")
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-ServerboundPlayerActionPacket = JavaClass("net.minecraft.network.protocol.game.ServerboundPlayerActionPacket")
-ServerboundSwingPacket = JavaClass("net.minecraft.network.protocol.game.ServerboundSwingPacket")
-dir = JavaClass("net.minecraft.core.Direction")
-InteractionHand = JavaClass("net.minecraft.world.InteractionHand")
-x = {x}
-y = {y}
-z = {z}
-direction = "{direction}"
-hand = "{hand}"
-pos = BlockPos(x,y,z)
-if direction.lower().strip() == "up": direction = dir.UP
-elif direction.lower().strip() == "down": direction = dir.DOWN
-elif direction.lower().strip() == "north": direction = dir.NORTH
-elif direction.lower().strip() == "east": direction = dir.EAST
-elif direction.lower().strip() == "south": direction = dir.SOUTH
-elif direction.lower().strip() == "west": direction = dir.WEST
-if hand.lower().strip() == "main": hand = InteractionHand.MAIN_HAND
-elif hand.lower().strip() == "off": hand = InteractionHand.SECONDARY_HAND
-mc.getConnection().send(ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, direction))
-mc.getConnection().send(ServerboundSwingPacket(hand))
-mc.getConnection().send(ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, direction))
-""")
+    Mine a block, on the server side.
+
+    Actions:
+    - Begin mining -> "begin"
+    - End mining -> "end"
+    - Abort mining -> "abort"
+    """
+    noreturn_function_call("packet_mine",action.lower(),x,y,z,direction.lower(),hand.lower())
 
 def terminate():
     """
     Shut down the entire JVM in an instant.
     Here be dragons! Can corrupt worlds.
     """
-    eps(
-r"""
-Runtime = JavaClass("java.lang.Runtime")
-Runtime.getRuntime().halt(1)
-""")
+    noreturn_function_call("terminate")
 
 def crash(reason:str="Intentional crash"):
     """
     Same as if you were to normally crash, or by holding down F3+C
     """
-    eps(
-fr"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-Throwable = JavaClass("java.lang.Throwable")
-CrashReport = JavaClass("net.minecraft.CrashReport")
-def crash():
-    mc.delayCrash(CrashReport("Controlled crash from MC-Tools",Throwable("{reason}")))
-    mc.handleDelayedCrash()
-mc.execute(ManagedCallback(crash))
-""")
+    noreturn_function_call("crash",reason)
 
 def disconnect():
     """
-    "Gracefully" disconnect from the server. Same as exiting from the pause menu
+    "Gracefully" disconnect from the server
+
+    Also exits single player worlds
     """
-    eps(
-r"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-Component = JavaClass("net.minecraft.network.chat.Component")
-mc.player.connection.getConnection().disconnect(Component.translatable("multiplayer.disconnect.generic"))
-""")
+    noreturn_function_call("disconnect")
 
 def terminate_connection():
     """
-    Leave only on the server side, by crashing the TCP channel.
+    Leave only on the server side, by crashing the NETTY channel.
+
+    You might get kicked, but its not guaranteed
     """
-    eps(
-r"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-mc.getConnection().close()
-""")
+    noreturn_function_call("terminate_connection")
 
 def hide_chat():
     """
     Hide the chat
     """
-    eps(
-r"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-mc.options.chatScale().set(0.0)
-""")
+    noreturn_function_call("hide_chat")
 
-def show_chat(scale=None):
+def show_chat():
     """
     Show the chat
     """
-    eps(
-fr"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-mc.options.chatScale().set({chat_scale} if not {scale} else {scale})
-""")
+    noreturn_function_call("show_chat")
 
-def buffer(func,args:tuple):
+def get_tps():
     """
-    Buffer up function calls
+    An estimate on the tps of the server
     """
-    buffer_list.append((func,args))
+    return _snapshot.get("tps", 20)
 
-def flush_buffer(leave:bool=False) -> list:
+def get_tick_time():
     """
-    Send all function calls in the buffer, all at once
+    An estimate on the tick time of the server
     """
-    out = [func(*args) for func, args in buffer_list]
-    if leave: disconnect()
-    return out
+    return _snapshot.get("tick_time",0.05)
 
-def flush_buffer_in_pyjinn(imports:tuple=(),leave:bool=False):
-    """
-    Send all function calls in the buffer, all at once (ran in pyjinn, finishes in the same frame)
-    """
-    code = "\n".join(imports) + "\n" + """mc = JavaClass("net.minecraft.client.Minecraft").getInstance()\nComponent = JavaClass("net.minecraft.network.chat.Component")\nmc.getConnection().close()\n""" if leave else ""
-    for func, args in buffer_list:
-        try: func_name = func.__name__
-        except: func_name = func.name
-        out = []
-        for arg in args:
-            if isinstance(arg,str):
-                out.append(f'"{arg}"')
-            else:
-                out.append(arg)
-        args = out
-        code += f"{func_name}({", ".join(args)})\n"
-    code += """mc.player.connection.getConnection().disconnect(Component.translatable("multiplayer.disconnect.generic"))""" if leave else ""
-    eps(fr"""
-    {code}
-    """)
-
-def clear_buffer():
-    """
-    Clears out all buffered function calls
-    """
-    buffer_list.clear()
-
-def _monitor_tps():
-    def monitor():
-        global tick_time
-        global session
-        global _time_since_last_tick
-        last_session = session
-        last_session_time = perf_counter()
-        while True:
-            with lock:
-                try:
-                    extracted = get_global_variable("ticktimedata")
-                    if extracted:
-                        tick_time = float(extracted[1:])
-                        session = int(extracted[0])
-                    if session != last_session:
-                        last_session = session
-                        last_session_time = perf_counter()
-                    _time_since_last_tick = perf_counter() - last_session_time
-                except: pass
-    
-    Thread(target=monitor,daemon=True).start()
-    for job in job_info():
-        if len(job.command) > 1:
-            if job.command[1] == "#TICKTIMESCRIPT":
-                _log("Joining already existing tick monitor...")
-                return True
-    eps(
-    fr"""
-#TICKTIMESCRIPT
-# An MC-Tools script. DO NOT KILL
-ClientboundSetTimePacket = JavaClass("net.minecraft.network.protocol.game.ClientboundSetTimePacket")
-System = JavaClass("java.lang.System")
-Math = JavaClass("java.lang.Math")
-prev = System.currentTimeMillis()
-path = System.getProperty("user.dir") + "\\minescript\\tick_time.txt"
-chain = 0
-if "mc_tools" not in __script__.vars["game"]:
-    __script__.vars["game"]["mc_tools"] = {"{"}{"}"}
-def save(data):
-    global chain
-    chain = chain % 9
-    chain += 1
-    __script__.vars["game"]["mc_tools"]["ticktimedata"] = str(chain) + str(data)
-def on_clientbound_packet(event):
-    global prev
-    if isinstance(event.packet, ClientboundSetTimePacket):
-        now = System.currentTimeMillis()
-        tick_time = (now - prev) / 20000
-        try: save(tick_time)
-        except: pass
-        prev = now
-add_event_listener("clientbound_packet", on_clientbound_packet)
-""")
-_monitor_tps()
-
-def get_tick_time() -> float:
-    """
-    A really strong estimate on the tick time
-    """
-    return tick_time
-
-def get_tps() -> float:
-    """
-    A really strong estimate on the tps
-    """
-    return 1/tick_time
-
-def time_since_last_tick() -> float:
+def get_time_since_last_tick():
     """
     The estimated time since the last tick
     """
-    return _time_since_last_tick
+    return _snapshot.get("tslt",0)
 
-def delay(func,args:tuple,by:int,threaded:bool=True,server:bool=True) -> Any:
+def get_fps():
     """
-    Delay a function call by a given amount of ticks
+    Returns the current fps of the game
     """
-    def _delay():
-        index = 0
-        while True:
-            if index >= by:
-                return func(*args)
-            index += 1
-            sleep(get_tick_time() if server and get_tick_time() > 0 else 0.05)
-    if threaded:
-        Thread(target=_delay,daemon=True).start()
-    else:
-        _delay()
+    return _snapshot.get("fps",60)
 
-def swap_to_hotbar(inv_slot:int,hotbar_slot:int):
+def sleep_ticks(ticks):
     """
-    Reimplements the functionality of player_inventory_slot_to_hotbar
+    Like `time.sleep`, but with client ticks instead of seconds
     """
-    eps(
-fr"""
-ClickType = JavaClass("net.minecraft.world.inventory.ClickType")
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-mc.gameMode.handleInventoryMouseClick(mc.player.containerMenu.containerId, {hotbar_slot}, {inv_slot}, ClickType.SWAP, mc.player)
-mc.gameMode.handleInventoryMouseClick(mc.player.containerMenu.containerId, {inv_slot}, {hotbar_slot}, ClickType.SWAP, mc.player)
-""")
+    delayed_function_call("sleep_ticks",ticks)
 
-def execute_and_leave(command:str):
+def freeze(time):
     """
-    execute a command, and leave, on the same tick. 
-    Simply using execute() then disconnect() may end up epsuting both of them 1 server tick apart
+    Freezes the game for a set amount of time
+    Same as R-clicikng the window border
     """
-    eps(
-fr"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-Component = JavaClass("net.minecraft.network.chat.Component")
-execute("{command}")
-mc.player.connection.getConnection().disconnect(Component.translatable("multiplayer.disconnect.generic"))
-""")
+    await_function_call("freeze",time)
+
+def join_server(ip, delay=0):
+    """
+    Automatically exits the current server, and joins another
+    Note: a positive delay will result in the game freezing for that long. Do not worry, it will not crash
+    """
+    with EventQueue() as events:
+        events.register_world_listener()
+        delayed_function_call("join_server",ip,delay)
+
+def show_toast(title, message):
+    """
+    Shows an information toast
+    """
+    noreturn_function_call("show_toast",title,message)
+
+def execute_and_leave(cmd):
+    """
+    execute a command, and leave, on the same tick.
+    Simply using execute() then disconnect() may end up executing both of them 1 server tick apart
+    """
+    noreturn_function_call("execute_and_leave",cmd)
 
 def remove_server_resource_pack():
     """
     Removes the server resource pack
     """
-    eps(
-r"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-mc.clearDownloadedResourcePacks()
-""")
+    noreturn_function_call("rsrp")
 
-def steal(filter:str=None):
-    """
-    Steal all items from the currently open container.
-    Can be filtered for namespaced:id-s
-    """
-    eps(
-fr"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-ClickType = JavaClass("net.minecraft.world.inventory.ClickType")
-for item in container_get_items():
-    if item.item == "{filter}" or "{filter}" == "None":
-        mc.gameMode.handleInventoryMouseClick(mc.player.containerMenu.containerId, item.slot, 1, ClickType.QUICK_MOVE, mc.player)
-""")
-
-def dump(filter:str=None):
-    """
-    Dump all items from your inventory, the currently open container.
-    Can be filtered for namespaced:id-s
-    """
-    eps(
-fr"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-ClickType = JavaClass("net.minecraft.world.inventory.ClickType")
-size = mc.screen.getMenu().getItems().size()
-extra = mc.screen.getMenu().getItems().size() - 36
-for slot in range(extra, size):
-    item = None
-    for _item in container_get_items(): 
-        if _item.slot == slot: 
-            item = _item
-    if item is None: continue
-    if item.item == "{filter}" or "{filter}" == "None":
-        mc.gameMode.handleInventoryMouseClick(mc.player.containerMenu.containerId, slot, 1, ClickType.QUICK_MOVE, mc.player)
-""")
-
-def _mouse_unlocker():
-    for job in job_info():
-        if len(job.command) > 1:
-            if job.command[1] == "#MOUSEUNLOCKSCRIPT":
-                _log("Joining already existing mouse unlocker...")
-                return True
-    eps(fr"""
-#MOUSEUNLOCKSCRIPT
-# An MC-Tools script. DO NOT KILL
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-HudRenderCallback = JavaClass("net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback")
-ARGB = JavaClass("net.minecraft.util.ARGB")
-Component = JavaClass("net.minecraft.network.chat.Component")
-ContainerScreen = JavaClass("net.minecraft.client.gui.screens.inventory.ContainerScreen")
-ChestMenu = JavaClass("net.minecraft.world.inventory.ChestMenu")
-Inventory = JavaClass("net.minecraft.world.entity.player.Inventory")
-EntityEquipment = JavaClass("net.minecraft.world.entity.EntityEquipment")
-if "mc_tools" not in __script__.vars["game"]:
-    __script__.vars["game"]["mc_tools"] = {"{"}{"}"}
-__script__.vars["game"]["mc_tools"]["unlock_mouse"] = False
-inv = Inventory(mc.player, EntityEquipment())
-CustomScreen = ContainerScreen(ChestMenu.oneRow(0, inv), inv, Component.literal("Mouse Unlocked"))
-first = False
-def handle_render(ctx,delta):
-    global first
-    matrices = ctx.pose()
-    if __script__.vars["game"]["mc_tools"]["unlock_mouse"]:
-        if __script__.vars["game"]["mc_tools"]["unlock_mouse"] == "Block":
-            mc.setScreen(CustomScreen)
-            delta = delta.getRealtimeDeltaTicks()
-            matrices.pushMatrix()
-            matrices.translate(10000,10000)
-        elif __script__.vars["game"]["mc_tools"]["unlock_mouse"] == "Non":
-            mc.mouseHandler.releaseMouse()
-        first = True
-    else:
-        if first:
-            mc.player.closeContainer()
-            mc.mouseHandler.grabMouse()
-            first = False
-        matrices.pushMatrix()
-        matrices.translate(0,0)
-HudRenderCallback.EVENT.register(HudRenderCallback(ManagedCallback(handle_render)))
-""")
-_mouse_unlocker()
-
-def unlock_mouse(blocking:bool=True):
-    """
-    Unlock the mouse, allowing it to be moved freely
-    If blocking is True, it will attempt to block interaction with the game
-    """
-    eps(
-fr"""
-x=0
-__script__.vars["game"]["mc_tools"]["unlock_mouse"] = "{"Non" if not blocking else "Block"}"
-""")
-
-def lock_mouse():
-    """
-    Lock the mouse, allowing the camera to be rotated
-    """
-    eps(
-r"""
-x=0
-__script__.vars["game"]["mc_tools"]["unlock_mouse"] = False
-""")
-
-def join_server(ip:str,delay:float=0.0):
-    """
-    Automatically exits the current server, and joins another
-    Note: a positive delay will result in the game freezing for that long. Do not worry, it will not crash
-    """
-    eps(
-fr"""
-import sys
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-ServerAddress = JavaClass("net.minecraft.client.multiplayer.resolver.ServerAddress")
-ServerData = JavaClass("net.minecraft.client.multiplayer.ServerData")
-ConnectScreen = JavaClass("net.minecraft.client.gui.screens.ConnectScreen")
-Component = JavaClass("net.minecraft.network.chat.Component")
-TitleScreen = JavaClass("net.minecraft.client.gui.screens.TitleScreen")
-JoinMultiplayerScreen = JavaClass("net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen")
-Thread = JavaClass("java.lang.Thread")
-def connect():
-    if {delay} > 0:
-        Thread.sleep(int({delay}*1000))
-    ConnectScreen.startConnecting(
-    JoinMultiplayerScreen(TitleScreen()),
-    mc,
-    ServerAddress.parseString("{ip}"),
-    ServerData("Minecraft Server", "{ip}", ServerData.Type.OTHER),
-    False,
-    None)
-    sys.exit(1)
-def world(event):
-    if event.connected: return
-    mc.execute(ManagedCallback(connect))
-add_event_listener("world",world)
-mc.player.connection.getConnection().disconnect(Component.translatable("multiplayer.disconnect.generic"))
-""")
-
-def get_tablist() -> list:
-    eps(
-fr"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-plyrs = mc.getConnection().getListedOnlinePlayers()
-out = []
-for playerdat in plyrs:
-    out.append([
-        playerdat.getTabListDisplayName().getString(),
-        playerdat.getLatency()
-        ])
-__script__.vars["game"]["mc_tools"]["tablist"] = out
-""")
-    sleep(0.01)
-    return get_global_variable("tablist")
-
-def freeze(_for:float):
-    """
-    Freezes the game for a set amount of time
-    Same as R-clicikng the window border
-    Note: Will pause any and all pyjinn processes for the duration of the freeze
-    """
-    eps(
-fr"""
-Thread = JavaClass("java.lang.Thread")
-Thread.sleep({_for}*1000)
-""")
-
-def _block_packet_script():
-    for job in job_info():
-        if len(job.command) > 1:
-            if job.command[1] == "#BLOCKPACKETSCRIPT":
-                _log("Joining already existing packet blocker...")
-                return True
-    eps(
-fr"""
-#BLOCKPACKETSCRIPT
-# An MC-Tools script. DO NOT KILL
-mappings = JavaClass("net.minescript.common.Minescript").mappingsLoader.get()
-if "blocked_packets" not in __script__.vars["game"]["mc_tools"]:
-    __script__.vars["game"]["mc_tools"]["blocked_packets"] = []
-def c2s(event):
-    _class = str(event.packet.getClass())
-    p = mappings.getPrettyClassName(_class.split(" ")[-1]).split(".")[-1]
-    if p in __script__.vars["game"]["mc_tools"]["blocked_packets"]:
-        event.cancel()
-add_event_listener("serverbound_packet",c2s)
-""")
-_block_packet_script()
-
-def block_packet(packet:str):
-    """
-    Intercepts a packet, so that it never reaches the server
-    """
-    eps(
-fr"""
-if "blocked_packets" not in __script__.vars["game"]["mc_tools"]:
-    __script__.vars["game"]["mc_tools"]["blocked_packets"] = []
-__script__.vars["game"]["mc_tools"]["blocked_packets"].append("{packet}")
-""")
-
-def unblock_packet(packet:str):
-    """
-    Stops intercepting a specific packet
-    """
-    eps(
-fr"""
-if "blocked_packets" not in __script__.vars["game"]["mc_tools"]:
-    __script__.vars["game"]["mc_tools"]["blocked_packets"] = []
-[__script__.vars["game"]["mc_tools"]["blocked_packets"].pop(i) for i in range(len(__script__.vars["game"]["mc_tools"]["blocked_packets"])) if __script__.vars["game"]["mc_tools"]["blocked_packets"][i] == "{packet}"]
-""")
-
-def get_fps() -> int:
-    """
-    Returns the current fps of the game
-    """
-    return mc.getFps()
-
-def show_system_toast(title:str,message:str):
-    """
-    Display a system toast!
-    """
-    eps(
-fr"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-Component = JavaClass("net.minecraft.network.chat.Component")
-ToastManager = JavaClass("net.minecraft.client.gui.components.toasts.ToastManager")
-SystemToast = JavaClass("net.minecraft.client.gui.components.toasts.SystemToast")
-mc.getToastManager().addToast(SystemToast.multiline(mc, SystemToast.SystemToastId.PERIODIC_NOTIFICATION, Component.literal("{title}"), Component.literal("{message}")))
-""")
-
-def show_advancement_toast(message:str,type:str,item:str):
-    """
-    Display an advancement toast!
-    """
-    eps(
-fr"""
-mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
-AdvancementToast = JavaClass("net.minecraft.client.gui.components.toasts.AdvancementToast")
-AdvancementHolder = JavaClass("net.minecraft.advancements.AdvancementHolder")
-mappings = JavaClass("net.minescript.common.Minescript").mappingsLoader.get()
-ItemStack = JavaClass("net.minecraft.world.item.ItemStack")
-DisplayInfo = JavaClass("net.minecraft.advancements.DisplayInfo")
-Items = JavaClass("net.minecraft.world.item.Items")
-Component = JavaClass("net.minecraft.network.chat.Component")
-AdvancementType = JavaClass("net.minecraft.advancements.AdvancementType")
-Optional = JavaClass("java.util.Optional")
-Advancement = JavaClass("net.minecraft.advancements.Advancement")
-Map = JavaClass("java.util.Map")
-AdvancementRewards = JavaClass("net.minecraft.advancements.AdvancementRewards")
-AdvancementRequirements = JavaClass("net.minecraft.advancements.AdvancementRequirements")
-Identifier = JavaClass("net.minecraft.resources.Identifier")
-
-def add_padding(inp):
-    while mc.font.width(inp) < 130: inp += " "
-    return inp
-def reflect_field(_class, field_name):
-    clss = _class.getClass()
-    f = mappings.getRuntimeFieldName(clss, field_name)
-    field = clss.getDeclaredField(f)
-    field.setAccessible(True)
-    return field
-field = reflect_field(AdvancementType.{type.upper()}, "displayName")
-display = DisplayInfo(
-    ItemStack(Items.{item.upper()}),
-    Component.literal(add_padding("{message}")) if len("{message}")>0 else Component.empty(),
-    Component.literal(""),
-    Optional.empty(),
-    AdvancementType.{type.upper()},
-    True,
-    True,
-    False
-)
-advancement = Advancement(
-    Optional.empty(),
-    Optional.of(display),
-    AdvancementRewards.EMPTY,
-    Map.of(),
-    AdvancementRequirements.EMPTY,
-    False
-)
-holder = AdvancementHolder(
-    Identifier.fromNamespaceAndPath("", ""),
-    advancement
-)
-mc.getToastManager().addToast(AdvancementToast(holder))
-
-""")
-    
-def batch_java_calls(*code:str):
-    """
-    Batch up many java calls into one
-    """
-    raise NotImplementedError("batch_java_calls")
-    pass
-
+if __name__ == "__main__" and sys.argv[1:]:
+    code = "\n".join(sys.argv[1:])
+    loc = locals()
+    loc["rsrp"] = remove_server_resource_pack
+    exec(code,globals=globals(),locals=loc)

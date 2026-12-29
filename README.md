@@ -20,14 +20,18 @@
 ### `packet_use(x:int, y:int, z:int, direction:str="up", hand:str="main")`
 - Do a right click on a block on the server side
 - `x, y, z`: all integers
-- `direction`: up/down or NESW as string (example: "north") (OPTIONAL, DEFAULTS TO "up")
-- `hand`: "main" for main hand, "off" for off hand (OPTIONAL, DEFAULTS TO "main")
+- `direction`: up/down or NESW as string (example: "north")
+- `hand`: "main" for main hand, "off" for off hand
 
-### `packet_mine(x:int, y:int, z:int, direction:str="up", hand:str="main")`
+### `packet_mine(action:str ,x:int, y:int, z:int, direction:str="up", hand:str="main")`
 - Mine a block on the server side (not instant!)
 - `x, y, z`: all integers
-- `direction`: up/down or NESW as string (example: "north") (OPTIONAL, DEFAULTS TO "up")
-- `hand`: "main" for main hand, "off" for off hand (OPTIONAL, DEFAULTS TO "main")
+- `direction`: up/down or NESW as string (example: "north")
+- `hand`: "main" for main hand, "off" for off hand
+- `action`:
+  - Begin mining -> `"begin"`
+  - End mining -> `"end"`
+  - Abort mining -> `"abort"`
 
 ### `crash()`
 - Performs a graceful crash (saves game before crashing)
@@ -39,13 +43,12 @@
 
 ### `disconnect()`
 - Gracefully disconnects you
-- Same as if you were to exit using the pause menu
 - Works in single player
 
 ### `terminate_connection()`
-- Severs the TCP connection to the server
-- Only leaves on the server (will be timed out)
-- Client never gets kicked
+- Severs the NETTY pipeline to the server
+- Only leaves on the server (may get timed out)
+- Client may get kicked, usually you wont be
 
 ### `hide_chat()`
 - Hide the chat
@@ -55,46 +58,14 @@
 - Show chat
 - Excludes the input bar
 
-### `buffer(func:callable, args:tuple)`
-- Buffer up a lot of function calls
-- `func`: a callable
-- `args`: all arguments as a tuple (or other iterable)
-
-### `flush_buffer(leave:bool=False)`
-- Execute all function calls buffered up
-- `Leave`: if true, disconnect after flush
-
-### `flush_buffer_in_pyjinn(imports:tuple=(), leave:bool=False)`
-- Execute all function calls buffered up
-- Runs in pyjinn, usually finishes on the same frame
-- `Leave`: if true, disconnect after flush
-- `imports`: An iterable, of imports (`"import minescript"`). Needed if the functions in the buffer are not declared in pyjinn already
-
-### `clear_buffer()`
-- Deletes all buffered function calls
-
 ### `get_tick_time() -> float`
-- Returns a really good estimate on the servers tick time (the time between two ticks)
+- Returns an estimate on the servers tick time (the time between two ticks)
 
 ### `get_tps() -> float`
-- Returns a really good estimate of the servers TPS (ticks per second)
+- Returns an estimate of the servers TPS (ticks per second)
 
 ### `time_since_last_tick()`
-- The estimated time since the last server update
-- Normal times are ~1 second, at 20 tps
-
-### `delay(func:callable, args:tuple, by:int, threaded:bool=True, server:bool=True)`
-- Delays a function call
-- `func`: a callable
-- `args`: all arguments as a tuple (or other iterable)
-- `by`: the delay in server ticks
-- `threaded`: If True, the delay will happen on a new thread
-- `server`: If true, delay ticks will be in line with the servers ticks
-
-### `swap_to_hotbar(inv_slot:int, hotbar_slot:int)`
-- Reimplements the functionality of `player_inventory_slot_to_hotbar()`
-- `inv_slot`: 9-35
-- `hotbar_slot`: 0-8
+- The estimated time since the last server tick
 
 ### `execute_and_leave(command:str)`
 - Executes a command, and leaves in the same tick
@@ -103,61 +74,23 @@
 ### `remove_server_rescource_pack()`
 - Removes forced server rescource packs
 
-### `steal(filter:str=None)`
-- Steal all items from the currently open container
-- Can be filtered for namespaced:id-s (None for no filter)
-
-### `dump(filter:str=None)`
-- Dump all items from your inventory, to the currently open container
-- Can be filtered for namespaced:id-s (None for no filter)
-
-### `unlock_mouse(blocking:bool=True)`
-- Unlock the mouse, allowing it to be moved freely
-- If blocking is True, this will attempt to block inputs
-
-### `lock_mouse()`
-- Lock the mouse, allowing the camera to be rotated (Other guis may still unlock the mouse)
-
-### `get_minescript_version_index()`
-- Returns the version index of minescript
-
-### `set_global_variable(key:str,dat:any)`
-- Set a global variable
-- Global variables can be accessed by any process (even pyjinn), and persist until a restart of the game
-
-### `get_global_variable(key:str)`
-- Get a global variable
-- Global variables can be accessed by any process (even pyjinn), and persist until a restart of the game
-
 ### `join_server(ip:str,delay:float=0.0)`
 - Automatically exits the current server, and joins another
 - Note: a positive delay will result in the game freezing for that long. Do not worry, it will not crash
-
-### `get_tablist() -> list`
-- Returns a list of players and their latency from the tablist
-- `[TablistDisplayName, Latency]`
-
-### `eps(code:str)`
-- Executes some pyjinn code
-- Non blocking and very fast, but you cannot have returns
-- Code cannot contain >'< (single quote)
 
 ### `freeze(_for:float)`
 - Freezes the game for a set amount of time
 - Same as R-clicikng the window border
 - Note: Will pause any and all pyjinn processes for the duration of the freeze
 
-### `block_packet(packet:str)`
-- Block an outgoing packet by name
-
-### `unblock_packet(packet:str)`
-- Stop blocking an outgoing packet by name
-
 ### `get_fps() -> int`
 - Returns the fps of the game
 
 ### `show_toast(title:str,message:str)`
 - Display a toast!
+
+### `sleep_ticks(ticks:int)`
+- Like `time.sleep`, but with client ticks instead of seconds
 
 ## Usage:
 ```py
@@ -167,13 +100,13 @@ Note: You can run a function, without having to make a burner script, by appendi
 
 Example:
 ```
-\mc_tools packet_use(0,0,0)\ndump()
+\mc_tools 'from minescript import chat' 'chat("bye!")' 'sleep_ticks(30)' 'disconnect()'
 # Executes:
-packet_use(0,0,0)
-dump()
-# mc_tools is auto imported (*)
+from minescript import chat
+chat("bye!")
+sleep_ticks(30)
+disconnect()
 ```
-To use quotes (`"` and `'`) use `/$` and `\$` (respectively)
 
 ## MORE TO COME IN THE FUTURE
 last updated on 08/06/2026

@@ -636,9 +636,9 @@ def get_fps() -> int:
     """
     return mc.getFps()
 
-def show_toast(title:str,message:str):
+def show_system_toast(title:str,message:str):
     """
-    Display a toast!
+    Display a system toast!
     """
     eps(
 fr"""
@@ -649,9 +649,68 @@ SystemToast = JavaClass("net.minecraft.client.gui.components.toasts.SystemToast"
 mc.getToastManager().addToast(SystemToast.multiline(mc, SystemToast.SystemToastId.PERIODIC_NOTIFICATION, Component.literal("{title}"), Component.literal("{message}")))
 """)
 
+def show_advancement_toast(message:str,type:str,item:str):
+    """
+    Display an advancement toast!
+    """
+    eps(
+fr"""
+mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
+AdvancementToast = JavaClass("net.minecraft.client.gui.components.toasts.AdvancementToast")
+AdvancementHolder = JavaClass("net.minecraft.advancements.AdvancementHolder")
+mappings = JavaClass("net.minescript.common.Minescript").mappingsLoader.get()
+ItemStack = JavaClass("net.minecraft.world.item.ItemStack")
+DisplayInfo = JavaClass("net.minecraft.advancements.DisplayInfo")
+Items = JavaClass("net.minecraft.world.item.Items")
+Component = JavaClass("net.minecraft.network.chat.Component")
+AdvancementType = JavaClass("net.minecraft.advancements.AdvancementType")
+Optional = JavaClass("java.util.Optional")
+Advancement = JavaClass("net.minecraft.advancements.Advancement")
+Map = JavaClass("java.util.Map")
+AdvancementRewards = JavaClass("net.minecraft.advancements.AdvancementRewards")
+AdvancementRequirements = JavaClass("net.minecraft.advancements.AdvancementRequirements")
+Identifier = JavaClass("net.minecraft.resources.Identifier")
+
+def add_padding(inp):
+    while mc.font.width(inp) < 130: inp += " "
+    return inp
+def reflect_field(_class, field_name):
+    clss = _class.getClass()
+    f = mappings.getRuntimeFieldName(clss, field_name)
+    field = clss.getDeclaredField(f)
+    field.setAccessible(True)
+    return field
+field = reflect_field(AdvancementType.{type.upper()}, "displayName")
+display = DisplayInfo(
+    ItemStack(Items.{item.upper()}),
+    Component.literal(add_padding("{message}")) if len("{message}")>0 else Component.empty(),
+    Component.literal(""),
+    Optional.empty(),
+    AdvancementType.{type.upper()},
+    True,
+    True,
+    False
+)
+advancement = Advancement(
+    Optional.empty(),
+    Optional.of(display),
+    AdvancementRewards.EMPTY,
+    Map.of(),
+    AdvancementRequirements.EMPTY,
+    False
+)
+holder = AdvancementHolder(
+    Identifier.fromNamespaceAndPath("", ""),
+    advancement
+)
+mc.getToastManager().addToast(AdvancementToast(holder))
+
+""")
+    
 def batch_java_calls(*code:str):
     """
     Batch up many java calls into one
     """
     raise NotImplementedError("batch_java_calls")
     pass
+

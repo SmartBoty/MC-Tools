@@ -19,8 +19,8 @@ version_mappings = {
         ((26,2,0),(99,99,99)): (".gui",".gui.screen()",".gui.setScreen")
     },
     "toast_const": {
-        ((0,0,0),(26,1,2)): ("getToastManager","SystemToast.multiLine","mc,"),
-        ((26,2,0), (99,99,99)): ("toastManager","SystemToast","")
+        ((0,0,0),(26,1,2)): ("getToastManager","SystemToast.multiLine","mc,","ItemStack = JavaClass(\"net.minecraft.world.item.ItemStack\")"),
+        ((26,2,0), (99,99,99)): ("toastManager","SystemToast","","ItemStack = JavaClass(\"net.minecraft.world.item.ItemStackTemplate\")")
     }
 }
 
@@ -35,7 +35,7 @@ _bridge.bind(("127.0.0.1", 0))
 _bridge.listen(1)
 _port = _bridge.getsockname()[1]
 
-_script = eps(
+_global = eps(
 r"""
 import pyjinn_json as json
 import atexit
@@ -69,6 +69,22 @@ JoinMultiplayerScreen = JavaClass("net.minecraft.client.gui.screens.multiplayer.
 System = JavaClass("java.lang.System")
 ToastManager = JavaClass("net.minecraft.client.gui.components.toasts.ToastManager")
 SystemToast = JavaClass("net.minecraft.client.gui.components.toasts.SystemToast")
+ConfirmScreen = JavaClass("net.minecraft.client.gui.screens.ConfirmScreen")
+ConfirmLinkScreen = JavaClass("net.minecraft.client.gui.screens.ConfirmLinkScreen")
+Util = JavaClass("net.minecraft.util.Util")
+URL = JavaClass("java.net.URL")
+""" + toast_mapping[3] + r"""
+AdvancementToast = JavaClass("net.minecraft.client.gui.components.toasts.AdvancementToast")
+AdvancementHolder = JavaClass("net.minecraft.advancements.AdvancementHolder")
+DisplayInfo = JavaClass("net.minecraft.advancements.DisplayInfo")
+Items = JavaClass("net.minecraft.world.item.Items")
+AdvancementType = JavaClass("net.minecraft.advancements.AdvancementType")
+Optional = JavaClass("java.util.Optional")
+Advancement = JavaClass("net.minecraft.advancements.Advancement")
+Map = JavaClass("java.util.Map")
+AdvancementRewards = JavaClass("net.minecraft.advancements.AdvancementRewards")
+AdvancementRequirements = JavaClass("net.minecraft.advancements.AdvancementRequirements")
+Identifier = JavaClass("net.minecraft.resources.Identifier")
 
 bridge = Socket("127.0.0.1", """ + str(_port) + r""")
 bridge.setSoTimeout(1)
@@ -76,7 +92,7 @@ writer = BufferedWriter(OutputStreamWriter(bridge.getOutputStream(), StandardCha
 reader = BufferedReader(InputStreamReader(bridge.getInputStream(), StandardCharsets.UTF_8))
 frame_snapshot = {}
 sleep_ticks_queue = []
-
+asked_screen_returns = []
 
 screen_ids = 0
 screens = {}
@@ -157,6 +173,19 @@ toast_types = {
 def show_toast(title, message):
     mc""" + screen_mapping[0] + r""".""" + toast_mapping[0] + r"""().addToast(""" + toast_mapping[1] + r"""(""" + toast_mapping[2] + r""" toast_types["system"], Component.literal(title), Component.literal(message)))
 
+def show_advancement(message, icon, adv_type):
+    mc""" + screen_mapping[0] + r""".""" + toast_mapping[0] + r"""().addToast(AdvancementToast(AdvancementHolder(Identifier.fromNamespaceAndPath("", ""),Advancement(Optional.empty(),Optional.of(DisplayInfo(ItemStack(type(Items).getField(icon).get(type(Items))),Component.literal(message),Component.empty(),Optional.empty(),type(AdvancementType).getField(adv_type).get(type(AdvancementType)),True,False,False)),AdvancementRewards.EMPTY,Map.of(),AdvancementRequirements.EMPTY,False))))
+
+def ask_user_YN_favors_N(payload):
+    title, text, yes, no = payload["args"]
+    asked_screen_returns.append(mc""" + screen_mapping[1] + r""")
+    mc""" + screen_mapping[2] + r"""(ConfirmScreen(lambda result: (return_call({"ufcid":payload["ufcid"],"fail":False,"result":result}), mc""" + screen_mapping[2] + r"""(asked_screen_returns.pop())), Component.literal(title), Component.literal(text), Component.literal(yes), Component.literal(no) ))
+
+def ask_user_open_link(payload):
+    title, text, url = payload["args"]
+    asked_screen_returns.append(mc""" + screen_mapping[1] + r""")
+    text = (text + "§r§l\n\nOpen the following URL?\n§r§9§n§o" + url) if text else "§lOpen the following URL?\n§r§9§n" + url
+    mc""" + screen_mapping[2] + r"""(ConfirmLinkScreen(lambda result: (return_call({"ufcid":payload["ufcid"],"fail":False,"result":result}), mc""" + screen_mapping[2] + r"""(asked_screen_returns.pop()), Util.getPlatform().openUri(url) if result else None), Component.literal(title), Component.literal(text), url, Component.literal("No"), False))
 
 class OpCodes:
     CALL = 0
@@ -183,7 +212,10 @@ mappings = {
     "save_and_quit":lambda keep: mc.disconnect(TitleScreen(), keep),
     "show_toast": show_toast,
     "execute_and_leave": lambda cmd: (execute(cmd), mappings["disconnect"]()),
-    "rsrp": lambda: mc.clearDownloadedResourcePacks()
+    "rsrp": lambda: mc.clearDownloadedResourcePacks(),
+    "ask_user_YN_favors_N": ask_user_YN_favors_N,
+    "ask_user_open_link": ask_user_open_link,
+    "show_advancement":show_advancement
 }
 
 def return_call(data, hasfailed=False):
@@ -236,7 +268,8 @@ def tick(_):
         if item[0] <= 0:
             sleep_ticks_queue.pop(i)
             return_call({"ufcid":item[1],"result":None,"fail":False})
-    writer.flush()
+    try: writer.flush()
+    except: pass
 
 prev_tps_packet = System.currentTimeMillis()
 def s2c(event):
@@ -257,7 +290,7 @@ def atexit_worker():
     for listener in listeners:
         remove_event_listener(listener)
 atexit.register(atexit_worker)
-""")
+""").vars["game"]
 
 _conn, _ = _bridge.accept()
 _writer = _conn.makefile(mode="w",encoding="utf-8")
@@ -306,19 +339,19 @@ class GarbageCollectableScreen(GarbageCollectable):
     def __init__(self, id):
         super().__init__("screen", id)
 
-def new_ufcid(): return f"{get_ident()}@{uuid4()}"
+def new_ufcid() -> str: return f"{get_ident()}@{uuid4()}"
 
 def noreturn_function_call(func:str, *args):
     _action_queue.put_nowait({"ufcid":-1,"OP":_OpCodes.CALL,"func":func,"args":args})
 
-def await_function_call(func:str, *args):
+def await_function_call(func:str, *args) -> "Any":
     ufcid = new_ufcid()
     future = Future()
     _concurrent[ufcid] = future
     _action_queue.put_nowait({"ufcid":ufcid,"OP":_OpCodes.CALL,"func":func,"args":args})
     return future.result()["result"]
 
-def delayed_function_call(func:str, *args):
+def delayed_function_call(func:str, *args) -> "Any":
     ufcid = new_ufcid()
     future = Future()
     _concurrent[ufcid] = future
@@ -341,7 +374,7 @@ def packet_close():
     """
     noreturn_function_call("packet_close")
 
-def save_screen():
+def save_screen() -> GarbageCollectableScreen:
     """
     Save a screen, to restore later.
     """
@@ -353,13 +386,13 @@ def restore_screen(screen:GarbageCollectableScreen):
     """
     noreturn_function_call("restore_screen",screen.garbage_id)
 
-def packet_use(x,y,z,direction="up",hand="main"):
+def packet_use(x:float,y:float,z:float,direction:str="up",hand:str="main"):
     """
     Do a right click on a block on the server side.
     """
     noreturn_function_call("packet_use",x,y,z,direction.lower(),hand.lower())
 
-def packet_mine(action,x,y,z,direction="up",hand="main"):
+def packet_mine(action:str,x:float,y:float,z:float,direction:str="up",hand:str="main"):
     """
     Mine a block, on the server side.
 
@@ -391,11 +424,13 @@ def disconnect():
     """
     noreturn_function_call("disconnect")
 
-def terminate_connection():
+def shadow_disconnect():
     """
     Leave only on the server side, by crashing the NETTY channel.
 
-    You might get kicked, but its not guaranteed
+    To the server, it will seem like you disconnected
+
+    Works in single player aswell
     """
     noreturn_function_call("terminate_connection")
 
@@ -411,44 +446,44 @@ def show_chat():
     """
     noreturn_function_call("show_chat")
 
-def get_tps():
+def get_tps() -> float:
     """
     An estimate on the tps of the server
     """
     return _snapshot.get("tps", 20)
 
-def get_tick_time():
+def get_tick_time() -> float:
     """
     An estimate on the tick time of the server
     """
     return _snapshot.get("tick_time",0.05)
 
-def get_time_since_last_tick():
+def get_time_since_last_tick() -> float:
     """
     The estimated time since the last tick
     """
     return _snapshot.get("tslt",0)
 
-def get_fps():
+def get_fps() -> int:
     """
     Returns the current fps of the game
     """
     return _snapshot.get("fps",60)
 
-def sleep_ticks(ticks):
+def sleep_ticks(ticks:int):
     """
     Like `time.sleep`, but with client ticks instead of seconds
     """
     delayed_function_call("sleep_ticks",ticks)
 
-def freeze(time):
+def freeze(time:float):
     """
     Freezes the game for a set amount of time
     Same as R-clicikng the window border
     """
     await_function_call("freeze",time)
 
-def join_server(ip, delay=0):
+def join_server(ip:str, delay:float=0):
     """
     Automatically exits the current server, and joins another
     Note: a positive delay will result in the game freezing for that long. Do not worry, it will not crash
@@ -457,13 +492,26 @@ def join_server(ip, delay=0):
         events.register_world_listener()
         delayed_function_call("join_server",ip,delay)
 
-def show_toast(title, message):
+def show_toast(title:str, message:str):
     """
     Shows an information toast
     """
     noreturn_function_call("show_toast",title,message)
 
-def execute_and_leave(cmd):
+def show_advancement(message:str, type:str="task", icon:str="diamond"):
+    """
+    Shows an advancement toast!
+
+    `icon` must be the name of a vanilla item, like "diamond" or "dirt"
+
+    `type` can be any of the following:
+    - `task` -> Most advancements
+    - `goal` -> "Hired help" advancement is a `goal` for example
+    - `challenge` -> "How did we get here?" advancement is a `challenge` for example
+    """
+    noreturn_function_call("show_advancement",message,icon.upper(),type.upper())
+
+def execute_and_leave(cmd:str):
     """
     execute a command, and leave, on the same tick.
     Simply using execute() then disconnect() may end up executing both of them 1 server tick apart
@@ -475,6 +523,39 @@ def remove_server_resource_pack():
     Removes the server resource pack
     """
     noreturn_function_call("rsrp")
+
+def ask_user_YN(title:str, text:str, yes:str="Yes", no:str="No") -> bool:
+    """
+    Shows a YES / NO choice screen to the user
+
+    Returns wich button the user pressed (yes = True, no = False)
+
+    Favored option is the `no` option.
+    This means that it will be the button on the right side, and pressing escape will trigger that button aswell
+    """
+    return delayed_function_call("ask_user_YN_favors_N",title,text,yes,no)
+
+def ask_user_open_link(url:str, title:str="", text:str="") -> bool:
+    """
+    Shows an OPEN LINK choice screen to the user
+
+    Returns wether the user accepted opening the link
+
+    Note: `url` must be prepended with a protocol. I recommend `https://`
+    """
+    return delayed_function_call("ask_user_open_link",title,text,url)
+
+def game_globals() -> dict:
+    """
+    Returns a java map (dictionary), whose values and keys are shared between every minescript process running on the same game instance
+
+    Resets when the game restarts
+    """
+    return _global
+
+
+
+terminate_connection = shadow_disconnect
 
 if __name__ == "__main__" and sys.argv[1:]:
     code = "\n".join(sys.argv[1:])

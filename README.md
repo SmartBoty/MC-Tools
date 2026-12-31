@@ -45,10 +45,13 @@
 - Gracefully disconnects you
 - Works in single player
 
+### `shadow_disconnect()`
+- Leave only on the server side, by crashing the NETTY channel.
+- To the server, it will seem like you disconnected
+- Works in single player aswell
+
 ### `terminate_connection()`
-- Severs the NETTY pipeline to the server
-- Only leaves on the server (may get timed out)
-- Client may get kicked, usually you wont be
+- Deprecated allias for `shadow_disconnect`
 
 ### `hide_chat()`
 - Hide the chat
@@ -89,8 +92,30 @@
 ### `show_toast(title:str,message:str)`
 - Display a toast!
 
+### `show_advancement(message:str, type:str="task", icon:str="diamond")`
+- Shows an advancement toast!
+- `icon` must be the name of a vanilla item, like "diamond" or "dirt"
+- `type` can be any of the following:
+  - `task` -> Most advancements
+  - `goal` -> "Hired help" advancement is a `goal` for example
+  - `challenge` -> "How did we get here?" advancement is a `challenge` for example
+
 ### `sleep_ticks(ticks:int)`
 - Like `time.sleep`, but with client ticks instead of seconds
+
+### `ask_user_YN(title:str, text:str, yes:str="Yes", no:str="No") -> bool`
+- Shows a YES / NO choice screen to the user
+- Returns wich button the user pressed (yes = True, no = False)
+- Favored option is the `no` option. This means that it will be the button on the right side, and pressing escape will trigger that button aswell
+
+### `ask_user_open_link(url:str, title:str="", text:str="") -> bool`
+- Shows an OPEN LINK choice screen to the user
+- Returns wether the user accepted opening the link
+- Note: `url` must be prepended with a protocol. I recommend `https://`
+
+### `game_globals() -> dict`
+- Returns a java map (dictionary), whose values and keys are shared between every minescript process running on the same game instance
+- Resets when the game restarts
 
 ## Usage:
 ```py
